@@ -1683,6 +1683,15 @@ const api = {
         async update(name: string, data: EndpointRequest): Promise<EndpointType> {
             return await new ApiRequest().endpointDetail(name).update({ data })
         },
+        async materialize(name: string, syncFrequency: 'hourly' | 'daily' | 'weekly' = 'daily'): Promise<EndpointType> {
+            return await new ApiRequest()
+                .endpointDetail(name)
+                .withAction('materialize')
+                .create({ data: { sync_frequency: syncFrequency } })
+        },
+        async unmaterialize(name: string): Promise<EndpointType> {
+            return await new ApiRequest().endpointDetail(name).withAction('unmaterialize').create()
+        },
         async getLastExecutionTimes(data: EndpointLastExecutionTimesRequest): Promise<Record<string, string>> {
             if (data.names.length === 0) {
                 return {}

@@ -55,6 +55,15 @@ export const endpointLogic = kea<endpointLogicType>([
         deactivateEndpoint: (name: string) => ({ name }),
         deactivateEndpointSuccess: (response: any) => ({ response }),
         deactivateEndpointFailure: (error: any) => ({ error }),
+        materializeEndpoint: (name: string, syncFrequency: 'hourly' | 'daily' | 'weekly') => ({
+            name,
+            syncFrequency,
+        }),
+        materializeEndpointSuccess: (response: any) => ({ response }),
+        materializeEndpointFailure: (error: any) => ({ error }),
+        unmaterializeEndpoint: (name: string) => ({ name }),
+        unmaterializeEndpointSuccess: (response: any) => ({ response }),
+        unmaterializeEndpointFailure: (error: any) => ({ error }),
     }),
     reducers({
         endpointName: [null as string | null, { setEndpointName: (_, { endpointName }) => endpointName }],
@@ -196,6 +205,40 @@ export const endpointLogic = kea<endpointLogicType>([
         deactivateEndpointFailure: ({ error }) => {
             console.error('Failed to deactivate endpoint:', error)
             lemonToast.error('Failed to deactivate endpoint')
+        },
+        materializeEndpoint: async ({ name, syncFrequency }) => {
+            try {
+                const response = await api.endpoint.materialize(name, syncFrequency)
+                actions.materializeEndpointSuccess(response)
+            } catch (error) {
+                console.error('Failed to materialize endpoint:', error)
+                actions.materializeEndpointFailure(error)
+            }
+        },
+        materializeEndpointSuccess: ({ response }) => {
+            lemonToast.success('Endpoint materialization enabled successfully')
+            actions.loadEndpoint(response.name)
+        },
+        materializeEndpointFailure: ({ error }) => {
+            console.error('Failed to materialize endpoint:', error)
+            lemonToast.error('Failed to enable materialization')
+        },
+        unmaterializeEndpoint: async ({ name }) => {
+            try {
+                const response = await api.endpoint.unmaterialize(name)
+                actions.unmaterializeEndpointSuccess(response)
+            } catch (error) {
+                console.error('Failed to unmaterialize endpoint:', error)
+                actions.unmaterializeEndpointFailure(error)
+            }
+        },
+        unmaterializeEndpointSuccess: ({ response }) => {
+            lemonToast.success('Endpoint materialization disabled successfully')
+            actions.loadEndpoint(response.name)
+        },
+        unmaterializeEndpointFailure: ({ error }) => {
+            console.error('Failed to disable materialization:', error)
+            lemonToast.error('Failed to disable materialization')
         },
     })),
     permanentlyMount(),
