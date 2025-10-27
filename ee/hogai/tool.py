@@ -1,13 +1,15 @@
 import json
 import pkgutil
 import importlib
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from asgiref.sync import async_to_sync
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, InjectedToolCallId
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from posthog.schema import AssistantContextualTool
 
@@ -46,6 +48,12 @@ class ToolMessagesArtifact(BaseModel):
     """Return messages directly. Use with `artifact`."""
 
     messages: Sequence[AssistantMessageUnion]
+
+
+class MaxToolArgs(BaseModel):
+    """Base arguments schema for all MaxTools that provides an injected tool call id."""
+
+    tool_call_id: Annotated[str, InjectedToolCallId, SkipJsonSchema]
 
 
 class MaxTool(AssistantContextMixin, BaseTool):
@@ -161,3 +169,15 @@ class MaxTool(AssistantContextMixin, BaseTool):
         Override this factory to dynamically modify the tool name, description, args schema, etc.
         """
         return cls(team=team, user=user, state=state, config=config)
+
+
+class MaxSubtool(ABC):
+    def __init__(self, team: Team, user: User, state: AssistantState, context_manager: AssistantContextManager):
+        self._team = team
+        self._user = user
+        self._state = state
+        self._context_manager = context_manager
+
+    @abstractmethod
+    async def execute(self, *args, **kwargs) -> Any:
+        pass
