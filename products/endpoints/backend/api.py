@@ -54,6 +54,25 @@ MIN_CACHE_AGE_SECONDS = 300
 MAX_CACHE_AGE_SECONDS = 86400
 
 
+def can_materialize_endpoint(endpoint: Endpoint) -> tuple[bool, str]:
+    """
+    Check if endpoint can be materialized.
+
+    Returns: (can_materialize: bool, reason: str)
+    """
+    if endpoint.query.get("kind") != "HogQLQuery":
+        return False, "Only HogQL queries can be materialized"
+
+    if endpoint.query.get("variables"):
+        return False, "Queries with variables cannot be materialized"
+
+    hogql_query = endpoint.query.get("query")
+    if not hogql_query or not isinstance(hogql_query, str):
+        return False, "Query is empty or invalid"
+
+    return True, ""
+
+
 @extend_schema(tags=["endpoints"])
 class EndpointViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.ModelViewSet):
     # NOTE: Do we need to override the scopes for the "create"
@@ -85,7 +104,7 @@ class EndpointViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.Model
 
     def list(self, request: Request, *args, **kwargs) -> Response:
         """List all endpoints for the team."""
-        queryset = self.filter_queryset(self.get_queryset())
+        queryset = self.filter_queryset(self.get_queryset()).select_related("materialized_query")
 
         results = []
         for endpoint in queryset:
@@ -109,23 +128,39 @@ class EndpointViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.Model
 
     def retrieve(self, request: Request, name=None, *args, **kwargs) -> Response:
         """Retrieve an endpoint."""
-        endpoint = get_object_or_404(Endpoint, team=self.team, name=name)
-        return Response(
-            {
-                "id": str(endpoint.id),
-                "name": endpoint.name,
-                "description": endpoint.description,
-                "query": endpoint.query,
-                "parameters": endpoint.parameters,
-                "is_active": endpoint.is_active,
-                "cache_age_seconds": endpoint.cache_age_seconds,
-                "endpoint_path": endpoint.endpoint_path,
-                "created_at": endpoint.created_at,
-                "updated_at": endpoint.updated_at,
-                "created_by": UserBasicSerializer(endpoint.created_by).data,
-            },
-            status=status.HTTP_200_OK,
-        )
+        endpoint = get_object_or_404(Endpoint.objects.select_related("materialized_query"), team=self.team, name=name)
+
+        result = {
+            "id": str(endpoint.id),
+            "name": endpoint.name,
+            "description": endpoint.description,
+            "query": endpoint.query,
+            "parameters": endpoint.parameters,
+            "is_active": endpoint.is_active,
+            "endpoint_path": endpoint.endpoint_path,
+            "created_at": endpoint.created_at,
+            "updated_at": endpoint.updated_at,
+            "created_by": UserBasicSerializer(endpoint.created_by).data,
+            "is_materialized": endpoint.is_materialized,
+        }
+
+        if endpoint.is_materialized and endpoint.materialized_query:
+            result["materialization"] = {
+                "status": endpoint.materialization_status,
+                "last_materialized_at": (
+                    endpoint.last_materialized_at.isoformat() if endpoint.last_materialized_at else None
+                ),
+                "error": endpoint.materialization_error,
+                "can_materialize": True,
+            }
+        else:
+            can_mat, reason = can_materialize_endpoint(endpoint)
+            result["materialization"] = {
+                "can_materialize": can_mat,
+                "reason": reason if not can_mat else None,
+            }
+
+        return Response(result, status=status.HTTP_200_OK)
 
     def validate_request(self, data: EndpointRequest, strict: bool = True) -> None:
         query = data.query
@@ -270,21 +305,218 @@ class EndpointViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.Model
             raise ValidationError("Failed to update endpoint.")
 
     def destroy(self, request: Request, name=None, *args, **kwargs) -> Response:
-        """Delete a endpoint."""
+        """Delete an endpoint and clean up materialized query."""
         endpoint = get_object_or_404(Endpoint, team=self.team, name=name)
+
+        if endpoint.materialized_query:
+            endpoint.materialized_query.delete()
+
         endpoint.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(
-        request=EndpointRunRequest,
-        description="Update an existing endpoint. Parameters are optional.",
+        request={
+            "application/json": {
+                "type": "object",
+                "properties": {
+                    "sync_frequency": {"type": "string", "enum": ["hourly", "daily", "weekly"], "default": "daily"}
+                },
+            }
+        },
+        description="Enable materialization for this endpoint",
     )
-    @action(methods=["GET", "POST"], detail=True)
-    def run(self, request: Request, name=None, *args, **kwargs) -> Response:
-        """Execute a endpoint with optional parameters."""
-        endpoint = get_object_or_404(Endpoint, team=self.team, name=name, is_active=True)
-        data = self.get_model(request.data, EndpointRunRequest)
+    @action(methods=["POST"], detail=True)
+    def materialize(self, request: Request, name=None, *args, **kwargs) -> Response:
+        """Enable materialization for this endpoint."""
+        from datetime import timedelta
 
+        from posthog.warehouse.data_load.saved_query_service import trigger_saved_query_schedule
+        from posthog.warehouse.models import DataWarehouseSavedQuery
+
+        endpoint = get_object_or_404(Endpoint, team=self.team, name=name)
+
+        if endpoint.is_materialized:
+            raise ValidationError("Endpoint is already materialized")
+
+        can_mat, reason = can_materialize_endpoint(endpoint)
+        if not can_mat:
+            raise ValidationError(f"Cannot materialize endpoint: {reason}")
+
+        sync_frequency = request.data.get("sync_frequency", "daily")
+        frequency_map = {
+            "hourly": timedelta(hours=1),
+            "daily": timedelta(days=1),
+            "weekly": timedelta(weeks=1),
+        }
+
+        if sync_frequency not in frequency_map:
+            raise ValidationError(f"Invalid sync_frequency: {sync_frequency}")
+
+        sync_interval = frequency_map[sync_frequency]
+
+        # Create a SQL-safe table name: only alphanumeric and underscores
+        safe_endpoint_name = re.sub(r"[^a-zA-Z0-9_]", "_", endpoint.name)
+        table_name = f"__endpoint_team_{self.team.id}_{safe_endpoint_name}"
+
+        saved_query = DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name=table_name,
+            query=endpoint.query,
+            columns={},
+            is_materialized=True,
+            sync_frequency_interval=sync_interval,
+        )
+        before = endpoint
+        endpoint.materialized_query = saved_query
+        endpoint.is_materialized = True
+        endpoint.save()
+
+        change = changes_between(Endpoint, before, endpoint)
+        log_activity(
+            organization_id=self.organization.id,
+            team_id=self.team.id,
+            user=cast(User, request.user),
+            was_impersonated=is_impersonated_session(request),
+            item_id=str(endpoint.id),
+            scope="Endpoint",
+            activity="materialization_enabled",
+            detail=Detail(name=endpoint.name, changes=change),
+        )
+
+        try:
+            trigger_saved_query_schedule(saved_query)
+        except Exception as e:
+            capture_exception(e)
+
+        return Response(
+            {
+                "id": str(endpoint.id),
+                "name": endpoint.name,
+                "is_materialized": True,
+                "materialization_status": saved_query.status,
+                "sync_frequency": sync_frequency,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(methods=["POST"], detail=True)
+    def unmaterialize(self, request: Request, name=None, *args, **kwargs) -> Response:
+        """Disable materialization for this endpoint."""
+        endpoint = get_object_or_404(Endpoint, team=self.team, name=name)
+
+        if not endpoint.is_materialized:
+            raise ValidationError("Endpoint is not materialized")
+
+        saved_query = endpoint.materialized_query
+        if saved_query:
+            saved_query.delete()
+        before = endpoint
+        endpoint.materialized_query = None
+        endpoint.is_materialized = False
+        endpoint.save()
+        change = changes_between(Endpoint, before, endpoint)
+        log_activity(
+            organization_id=self.organization.id,
+            team_id=self.team.id,
+            user=cast(User, request.user),
+            was_impersonated=is_impersonated_session(request),
+            item_id=str(endpoint.id),
+            scope="Endpoint",
+            activity="materialization_disabled",
+            detail=Detail(name=endpoint.name, changes=change),
+        )
+
+        return Response(
+            {"id": str(endpoint.id), "name": endpoint.name, "is_materialized": False}, status=status.HTTP_200_OK
+        )
+
+    def _should_use_materialized_table(self, endpoint: Endpoint, data: EndpointRunRequest) -> bool:
+        """
+        Decide whether to use materialized table or inline execution.
+
+        Returns False if:
+        - Not materialized
+        - Materialization incomplete/failed
+        - User overrides present (variables, filters, query)
+        - Force refresh requested
+        """
+        if not endpoint.is_materialized or not endpoint.materialized_query:
+            return False
+
+        saved_query = endpoint.materialized_query
+        if saved_query.status not in ["Completed"]:
+            return False
+
+        if not saved_query.table:
+            return False
+
+        if data.variables_values:
+            return False
+
+        if data.refresh in ["force_blocking", "force_async"]:
+            return False
+
+        if data.query_override or data.filters_override:
+            return False
+
+        return True
+
+    def _execute_materialized_endpoint(
+        self, endpoint: Endpoint, data: EndpointRunRequest, request: Request
+    ) -> Response:
+        """Execute using materialized S3 table."""
+        from posthog.schema import RefreshType
+
+        saved_query = endpoint.materialized_query
+
+        materialized_hogql_query = HogQLQuery(
+            query=f"SELECT * FROM {saved_query.name}",
+            modifiers=HogQLQueryModifiers(useMaterializedViews=True),
+        )
+
+        query_request_data = {
+            "client_query_id": data.client_query_id,
+            "name": f"{endpoint.name}_materialized",
+            "refresh": data.refresh or RefreshType.BLOCKING,
+            "query": materialized_hogql_query.model_dump(),
+        }
+
+        merged_data = self.get_model(query_request_data, QueryRequest)
+
+        query, client_query_id, execution_mode = _process_query_request(
+            merged_data, self.team, data.client_query_id, request.user
+        )
+        self._tag_client_query_id(client_query_id)
+
+        if execution_mode not in BLOCKING_EXECUTION_MODES:
+            raise ValidationError("only sync modes are supported (refresh param)")
+
+        result = process_query_model(
+            self.team,
+            query,
+            execution_mode=execution_mode,
+            query_id=client_query_id,
+            user=cast(User, request.user),
+            is_query_service=(get_query_tag_value("access_method") == "personal_api_key"),
+            # cache_age_seconds=endpoint.cache_age_seconds if hasattr(endpoint, "cache_age_seconds") else None,
+        )
+
+        if isinstance(result, BaseModel):
+            result = result.model_dump(by_alias=True)
+
+        if isinstance(result, dict):
+            result["_materialized"] = True
+            result["_materialized_at"] = saved_query.last_run_at.isoformat() if saved_query.last_run_at else None
+
+        response_status = (
+            status.HTTP_202_ACCEPTED
+            if result.get("query_status") and result["query_status"].get("complete") is False
+            else status.HTTP_200_OK
+        )
+        return Response(result, status=response_status)
+
+    def _execute_inline_endpoint(self, endpoint: Endpoint, data: EndpointRunRequest, request: Request) -> Response:
+        """Execute using inline query (existing implementation)."""
         self.validate_run_request(data, endpoint)
         data.variables_values = data.variables_values or {}
 
@@ -303,7 +535,7 @@ class EndpointViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.Model
                 "client_query_id": data.client_query_id,
                 "filters_override": data.filters_override,
                 "name": endpoint.name,
-                "refresh": data.refresh,  # Allow overriding QueryRequest fields like refresh, client_query_id
+                "refresh": data.refresh,
                 "query": endpoint.query,
                 "variables_override": data.variables_override,
             }
@@ -348,6 +580,23 @@ class EndpointViewSet(TeamAndOrgViewSetMixin, PydanticModelMixin, viewsets.Model
             self.handle_column_ch_error(e)
             capture_exception(e)
             raise
+
+    @extend_schema(
+        request=EndpointRunRequest,
+        description="Execute endpoint with optional materialization.",
+    )
+    @action(methods=["GET", "POST"], detail=True)
+    def run(self, request: Request, name=None, *args, **kwargs) -> Response:
+        """Execute endpoint with optional parameters."""
+        endpoint = get_object_or_404(Endpoint, team=self.team, name=name, is_active=True)
+        data = self.get_model(request.data, EndpointRunRequest)
+
+        use_materialized = self._should_use_materialized_table(endpoint, data)
+
+        if use_materialized:
+            return self._execute_materialized_endpoint(endpoint, data, request)
+        else:
+            return self._execute_inline_endpoint(endpoint, data, request)
 
     def validate_run_request(self, data: EndpointRunRequest, endpoint: Endpoint) -> None:
         if endpoint.query.get("kind") == "HogQLQuery" and data.query_override:
